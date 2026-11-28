@@ -136,7 +136,10 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s | %(levelname)s | %(message)s'
 )
- 
+
+SUCCESS = 25
+logging.addLevelName(SUCCESS, 'SUCCESS')
+LEVELS = {'ERROR': logging.ERROR, 'WARNING': logging.WARNING, 'SUCCESS': SUCCESS}
 DATA_START_COL = 3  # column C — first real-data column, matches ingestion script
  
  
@@ -191,7 +194,23 @@ def scan_row(ws, row_num):
             break
         values.append(target_cell.value)
     return has_divider, values
- 
+
+def check_first_date(ws):
+    """The first date in column B should be the day-0 (injection) row, which
+    has no measurements. If any of the 5 columns after B (C-G) holds a
+    number on that row, the sheet has no real first_date. Returns an
+    issue string, or None if the sheet is fine."""
+    date_rows = find_date_rows(ws)
+    if not date_rows:
+        return None                       # already flagged by "No datetime found"
+    row = date_rows[0]
+    for col in range(DATA_START_COL, DATA_START_COL + 5):
+        cell = ws.cell(row=row, column=col)
+        if drop_non_numerics([cell.value]):
+            return (f"Row {row}: first date has a number in {cell.coordinate} "
+                    f"({cell.value}); expected a blank day-0 row, so this sheet "
+                    f"has no first_date")
+    return None
  
 def check_dividers_and_triplets(ws, date_rows):
     """
@@ -237,22 +256,28 @@ def qc_check_workbook(item):
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
         issues = []
- 
+
         model_id, passage, title_err = check_title_parses(ws.title)
         if title_err:
-            issues.append(title_err)
- 
+            issues.append(('ERROR', title_err))                  # <- was a WARNING
+
         date_rows = find_date_rows(ws)
         if not date_rows:
-            issues.append("No datetime found in column B")
+            if not title_err:                                 # We don't need to read the file if the name is not in the correct format. It's redundant in many cases.
+                issues.append(('ERROR', "No datetime found in column B"))
         else:
-            issues.extend(check_dividers_and_triplets(ws, date_rows))
- 
+            first_date_issue = check_first_date(ws)
+            if first_date_issue:
+                issues.append(('ERROR', first_date_issue))
+            issues.extend(('WARNING', m) for m in check_dividers_and_triplets(ws, date_rows))
+
+        for level, msg in issues:
+            logging.log(LEVELS[level], f"{filename} | {sheet_name} | {msg}")
+
         if issues:
-            for issue in issues:
-                logging.warning(f"{filename} | {sheet_name} | {issue}")
             result['flagged_sheets'].append({'sheet': sheet_name, 'issues': issues})
         else:
+            logging.log(SUCCESS, f"{filename} | {sheet_name} | passed all checks")
             result['clean_sheets'].append(sheet_name)
  
     return result
@@ -277,8 +302,8 @@ def run_qc(workbooks):
         for r in all_results:
             for flagged in r['flagged_sheets']:
                 print(f"\n  {r['filename']} | {flagged['sheet']}")
-                for issue in flagged['issues']:
-                    print(f"    - {issue}")
+                for level, issue in flagged['issues']:
+                    print(f"    - [{level}] {issue}")
     return all_results
  
  
@@ -410,7 +435,7 @@ if __name__ == '__main__':
         if args.d:
             workbooks = load_workbooks(args.d)
         elif args.f:
-            workbooks = [load_one(args.f)]
+            workbooks = [load_one(args.f)]    #
         else:
             workbooks = []
             print('No workbook folder or file selected.')

@@ -50,7 +50,7 @@ class TEST_MODEL_FILE:
     def find_first_date(ws):
         """Return the first datetime in column B of an openpyxl worksheet (None if none)."""
         for cell in ws["B"]:
-            if isinstance(cell.value, datetime):
+            if isinstance(cell.value, datetime):    
                 return cell.value
         return None
 
