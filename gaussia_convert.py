@@ -258,18 +258,17 @@ def qc_check_workbook(item):
         issues = []
 
         model_id, passage, title_err = check_title_parses(ws.title)
-        if title_err:
+        if title_err:  # We don't need to read the file if the name is not in the correct format. It's redundant in many cases.
             issues.append(('ERROR', title_err))                  # <- was a WARNING
-
-        date_rows = find_date_rows(ws)
-        if not date_rows:
-            if not title_err:                                 # We don't need to read the file if the name is not in the correct format. It's redundant in many cases.
-                issues.append(('ERROR', "No datetime found in column B"))
         else:
-            first_date_issue = check_first_date(ws)
-            if first_date_issue:
-                issues.append(('ERROR', first_date_issue))
-            issues.extend(('WARNING', m) for m in check_dividers_and_triplets(ws, date_rows))
+            date_rows = find_date_rows(ws)
+            if not date_rows:                                
+                issues.append(('ERROR', "No datetime found in column B"))
+            else:
+                first_date_issue = check_first_date(ws)
+                if first_date_issue:
+                    issues.append(('ERROR', first_date_issue))
+                issues.extend(('WARNING', m) for m in check_dividers_and_triplets(ws, date_rows))
 
         for level, msg in issues:
             logging.log(LEVELS[level], f"{filename} | {sheet_name} | {msg}")
