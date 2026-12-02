@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python
 # coding: utf-8
  
@@ -160,40 +159,47 @@ def check_title_parses(ws_title):
         return None, None, f"Title '{ws_title}' failed to parse: {e}"
  
  
+DIVIDER_LOOKAHEAD = 8  # how many cells past a 2+ blank gap to look for more data
+
+
 def scan_row(ws, row_num):
     """
-    Replicates the ingestion script's forward scan from column C, looking
-    for the "dividing None" (a None flanked by non-None cells on both
-    sides). Returns (has_divider, values) where values are the real
-    values collected before the divider (or before running off the end
-    of the row, if no divider was found).
+    Forward scan from column C looking for the "dividing None": a single
+    None with data on both sides. Returns (status, values):
+
+      'divider'    - found a dividing None; values are everything before it
+      'end_of_row' - the data just stopped (trailing blanks / edge of sheet)
+                     without a dividing None; values are everything collected
+      'empty'      - nothing at all on the row (day-0 row, future date, etc.)
+
+    Running into the trailing blank space at the end of a row is NOT a
+    divider. That used to be counted as one, which is why sheets missing
+    their divider were never flagged.
+
+    Only reads cells up to ws.max_column, so it never creates new cells
+    (openpyxl's ws.cell() creates a cell if it doesn't exist, which would
+    otherwise push max_column out by one on every scan).
     """
     values = []
-    has_divider = False
-    for col_index in range(DATA_START_COL, ws.max_column + 1):
-        target_cell = ws.cell(row=row_num, column=col_index)
-        next_cell = ws.cell(row=row_num, column=col_index + 1)
-        prev_cell = ws.cell(row=row_num, column=col_index - 1)
-        if (target_cell.value is None
-                and next_cell.value is not None
-                and prev_cell.value is not None):
-            has_divider = True
-            break
-        if(target_cell.value is None and next_cell.value is None):  #Checks if the next cells are empty
-            n = 0
-            found_non_empty = False
-            while n < 9 and (col_index + n) <= ws.max_column:
-                s_cell = ws.cell(row=row_num, column=col_index + n)
-                if s_cell.value is not None:
-                    found_non_empty = True
-                    break
-                n += 1
-            if found_non_empty:
+    last_col = ws.max_column
+    for col in range(DATA_START_COL, last_col + 1):
+        v = ws.cell(row=row_num, column=col).value
+        if v is None:
+            # Single None with data on both sides. col > DATA_START_COL so the
+            # date in column B can't act as the "left side" of a divider.
+            prev_v = ws.cell(row=row_num, column=col - 1).value
+            next_v = ws.cell(row=row_num, column=col + 1).value if col < last_col else None
+            if col > DATA_START_COL and prev_v is not None and next_v is not None:
+                return 'divider', values
+            # A gap of 2+ blanks: skip over it if more data follows shortly,
+            # otherwise the row has ended without a divider.
+            ahead_end = min(col + DIVIDER_LOOKAHEAD, last_col)
+            if any(ws.cell(row=row_num, column=c).value is not None
+                   for c in range(col + 1, ahead_end + 1)):
                 continue
-            has_divider = True
             break
-        values.append(target_cell.value)
-    return has_divider, values
+        values.append(v)
+    return ('empty' if not values else 'end_of_row'), values
 
 def check_first_date(ws):
     """The first date in column B should be the day-0 (injection) row, which
@@ -218,19 +224,25 @@ def check_dividers_and_triplets(ws, date_rows):
     whether the values collected before it are a clean multiple of 3
     (group_numbers expects triplets).
  
+    The first date row is day 0 (injection) and is blank by design, so it
+    is skipped. Rows with no values at all (not measured yet / harvested)
+    are skipped too.
+
     A single date row missing its divider isn't flagged on its own — but
     if MORE THAN ONE date row in the sheet is missing a divider, that's
     a pattern worth flagging rather than a one-off.
     """
     issues = []
     missing_divider_rows = []
-    
-    for row_num in date_rows:
-        has_divider, values = scan_row(ws, row_num)
+
+    for row_num in date_rows[1:]:          # skip day 0
+        status, values = scan_row(ws, row_num)
         #Have to drop all non-numeric values from values
         values = drop_non_numerics(values)
-        
-        if not has_divider:
+
+        if status == 'empty' or not values:
+            continue                       # no readings on this date
+        if status == 'end_of_row':
             missing_divider_rows.append(row_num)
             continue
         if len(values) % 3 != 0:
@@ -448,4 +460,3 @@ if __name__ == '__main__':
         print(str(e))
     finally:
         print('Done')
- 
