@@ -274,12 +274,21 @@ def qc_check_workbook(item):
             issues.append(('ERROR', title_err))                  # <- was a WARNING
         else:
             date_rows = find_date_rows(ws)
+            
             if not date_rows:                                
                 issues.append(('ERROR', "No datetime found in column B"))
             else:
                 first_date_issue = check_first_date(ws)
                 if first_date_issue:
                     issues.append(('ERROR', first_date_issue))
+                # Rows that have readings but no datetime in column B
+                letter_cols = designation_columns(ws, date_rows[0] - 1)
+                if letter_cols:
+                    num_cols = (len(letter_cols) + 1) * 3      # letters + Negative control, 3 replicates each
+                    undated = find_undated_data_rows(ws, date_rows, num_cols)
+                    if undated:
+                        issues.append(('WARNING',
+                                       f"{len(undated)} data row(s) missing a date in column B: rows {undated}"))
                 issues.extend(('WARNING', m) for m in check_dividers_and_triplets(ws, date_rows))
 
         for level, msg in issues:
@@ -316,8 +325,25 @@ def run_qc(workbooks):
                 for level, issue in flagged['issues']:
                     print(f"    - [{level}] {issue}")
     return all_results
- 
 
+
+def find_undated_data_rows(ws, date_rows, num_cols, date_col=2):
+    """
+    Row numbers below the first (day-0) date row that hold numeric readings
+    in the data columns but have no datetime in column B. These are the
+    rows build_records() silently skips, because it only reads date rows.
+
+    num_cols : how many columns from column C to check (letters + Negative, x3).
+    """
+    last_col = min(DATA_START_COL + num_cols - 1, ws.max_column)  # don't create cells past the sheet edge
+    undated = []
+    for r in range(date_rows[0] + 1, ws.max_row + 1):
+        if isinstance(ws.cell(row=r, column=date_col).value, datetime):
+            continue
+        row_vals = [ws.cell(row=r, column=c).value for c in range(DATA_START_COL, last_col + 1)]
+        if drop_non_numerics(row_vals):
+            undated.append(r)
+    return undated
 # In[36]:
  
 def load_one(path):
