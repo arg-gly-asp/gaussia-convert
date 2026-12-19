@@ -112,11 +112,12 @@ so it can be fixed by hand in Excel and re-checked.
  
 Checks:
 - Sheet title parses into model_id/passage
-- Every date row (col B) has a dividing None found via the same forward
-  scan the ingestion script uses. A single row missing its divider isn't
-  flagged; more than one missing divider in a sheet is treated as a
-  real pattern and gets flagged.
-- Value count before the divider is a clean multiple of 3 (triplets)
+- The header row (directly above the first date) has a Negative column.
+  No Negative header is an ERROR, and the sheet is skipped by ingestion.
+- Value count from column C through the Negative triplicate is a clean
+  multiple of 3 (triplets). Nothing to the right of Negative is read.
+- Dates in column B start with the earliest and get later going down.
+  Out-of-order or repeated dates are a WARNING; the rows are still ingested.
  
 Assumes the same helper functions used in the ingestion script
 (get_model_number, get_passage_number, load_workbooks) are importable
@@ -159,47 +160,40 @@ def check_title_parses(ws_title):
         return None, None, f"Title '{ws_title}' failed to parse: {e}"
  
  
-DIVIDER_LOOKAHEAD = 8  # how many cells past a 2+ blank gap to look for more data
+def is_negative_label(val):
+    """True for a Negative control header: 'Negative', 'Neg', 'Negative Control'..."""
+    return isinstance(val, str) and val.strip().lower().startswith('neg')
 
 
-def scan_row(ws, row_num):
+def find_last_data_col(ws, header_row):
     """
-    Forward scan from column C looking for the "dividing None": a single
-    None with data on both sides. Returns (status, values):
+    Last column that should ever be read: the 3rd replicate of the FIRST
+    Negative header, reading left to right from column C. The header sits over
+    the first of its 3 columns, same as the designation letters.
 
-      'divider'    - found a dividing None; values are everything before it
-      'end_of_row' - the data just stopped (trailing blanks / edge of sheet)
-                     without a dividing None; values are everything collected
-      'empty'      - nothing at all on the row (day-0 row, future date, etc.)
+    Raises ValueError if the header row has no Negative column.
+    """
+    for col in range(DATA_START_COL, ws.max_column + 1):
+        if is_negative_label(ws.cell(row=header_row, column=col).value):
+            return col + 2
+    raise ValueError(f"no Negative header found in header row {header_row}")
 
-    Running into the trailing blank space at the end of a row is NOT a
-    divider. That used to be counted as one, which is why sheets missing
-    their divider were never flagged.
 
-    Only reads cells up to ws.max_column, so it never creates new cells
-    (openpyxl's ws.cell() creates a cell if it doesn't exist, which would
-    otherwise push max_column out by one on every scan).
+def scan_row(ws, row_num, last_col):
+    """
+    Every non-blank value on the row from column C through last_col (the end of
+    the Negative triplicate, see find_last_data_col). Never reads past it.
+
+    Stays inside ws.max_column, because openpyxl's ws.cell() creates cells that
+    don't exist yet.
     """
     values = []
-    last_col = ws.max_column
-    for col in range(DATA_START_COL, last_col + 1):
+    for col in range(DATA_START_COL, min(last_col, ws.max_column) + 1):
         v = ws.cell(row=row_num, column=col).value
-        if v is None:
-            # Single None with data on both sides. col > DATA_START_COL so the
-            # date in column B can't act as the "left side" of a divider.
-            prev_v = ws.cell(row=row_num, column=col - 1).value
-            next_v = ws.cell(row=row_num, column=col + 1).value if col < last_col else None
-            if col > DATA_START_COL and prev_v is not None and next_v is not None:
-                return 'divider', values
-            # A gap of 2+ blanks: skip over it if more data follows shortly,
-            # otherwise the row has ended without a divider.
-            ahead_end = min(col + DIVIDER_LOOKAHEAD, last_col)
-            if any(ws.cell(row=row_num, column=c).value is not None
-                   for c in range(col + 1, ahead_end + 1)):
-                continue
-            break
-        values.append(v)
-    return ('empty' if not values else 'end_of_row'), values
+        if v is not None:
+            values.append(v)
+    return values
+
 
 def check_first_date(ws):
     """The first date in column B should be the day-0 (injection) row, which
@@ -218,45 +212,52 @@ def check_first_date(ws):
                     f"has no first_date")
     return None
  
-def check_dividers_and_triplets(ws, date_rows):
+def check_date_order(ws, date_rows):
     """
-    For each date row, check whether a dividing None was found at all, and
-    whether the values collected before it are a clean multiple of 3
-    (group_numbers expects triplets).
- 
+    The first date in column B should be the earliest, and every date after it
+    should be later than the one above. Returns a list of issue strings for
+    dates that go backwards and dates that appear more than once. Only
+    reports; the rows are still ingested.
+    """
+    dates = [(row, ws.cell(row=row, column=2).value.date()) for row in date_rows]
+    if not dates:
+        return []
+    issues = []
+    first_row, first_date = dates[0]
+    for (prev_row, prev_date), (row, date) in zip(dates, dates[1:]):
+        if date < first_date:
+            issues.append(f"Row {row}: date {date} is before the first date "
+                          f"({first_date}, row {first_row})")
+        elif date < prev_date:
+            issues.append(f"Row {row}: date {date} is earlier than the date above it "
+                          f"({prev_date}, row {prev_row})")
+
+    rows_by_date = defaultdict(list)
+    for row, date in dates:
+        rows_by_date[date].append(row)
+    for date, rows in rows_by_date.items():
+        if len(rows) > 1:
+            issues.append(f"Date {date} appears {len(rows)} times: rows {rows}")
+    return issues
+
+
+def check_triplets(ws, date_rows, last_col):
+    """
+    For each date row, check that the number of readings from column C through
+    the Negative triplicate is a clean multiple of 3.
+
     The first date row is day 0 (injection) and is blank by design, so it
     is skipped. Rows with no values at all (not measured yet / harvested)
-    are skipped too.
-
-    A single date row missing its divider isn't flagged on its own — but
-    if MORE THAN ONE date row in the sheet is missing a divider, that's
-    a pattern worth flagging rather than a one-off.
+    pass, since 0 is a multiple of 3.
     """
     issues = []
-    missing_divider_rows = []
-
     for row_num in date_rows[1:]:          # skip day 0
-        status, values = scan_row(ws, row_num)
-        #Have to drop all non-numeric values from values
-        values = drop_non_numerics(values)
-
-        if status == 'empty' or not values:
-            continue                       # no readings on this date
-        if status == 'end_of_row':
-            missing_divider_rows.append(row_num)
-            continue
+        values = drop_non_numerics(scan_row(ws, row_num, last_col))
         if len(values) % 3 != 0:
             issues.append(
-                f"Row {row_num}: {len(values)} data columns found before dividing gap, "
+                f"Row {row_num}: {len(values)} readings found up to the Negative control, "
                 f"not divisible by 3 (check for a missing/extra replicate or stray value)"
             )
- 
-    if len(missing_divider_rows) > 1:
-        issues.append(
-            f"{len(missing_divider_rows)} date row(s) with no dividing None found: "
-            f"rows {missing_divider_rows}"
-        )
- 
     return issues
  
  
@@ -281,6 +282,7 @@ def qc_check_workbook(item):
                 first_date_issue = check_first_date(ws)
                 if first_date_issue:
                     issues.append(('ERROR', first_date_issue))
+                issues.extend(('WARNING', m) for m in check_date_order(ws, date_rows))
                 # Rows that have readings but no datetime in column B
                 letter_cols = designation_columns(ws, date_rows[0] - 1)
                 if letter_cols:
@@ -289,7 +291,12 @@ def qc_check_workbook(item):
                     if undated:
                         issues.append(('WARNING',
                                        f"{len(undated)} data row(s) missing a date in column B: rows {undated}"))
-                issues.extend(('WARNING', m) for m in check_dividers_and_triplets(ws, date_rows))
+                try:
+                    last_col = find_last_data_col(ws, date_rows[0] - 1)
+                except ValueError as e:      # no Negative header
+                    issues.append(('ERROR', str(e)))
+                else:
+                    issues.extend(('WARNING', m) for m in check_triplets(ws, date_rows, last_col))
 
         for level, msg in issues:
             logging.log(LEVELS[level], f"{filename} | {sheet_name} | {msg}")
@@ -359,10 +366,10 @@ def designation_columns(ws, header_row):
     found = []
     for col in range(DATA_START_COL, ws.max_column + 1):
         val = ws.cell(row=header_row, column=col).value
+        if is_negative_label(val):
+            break
         if isinstance(val, str):
             label = val.strip()
-            if label.lower() == 'negative':
-                break
             if len(label) == 1 and label.isalpha():
                 found.append((label.upper(), col))
     return found
@@ -413,13 +420,18 @@ def build_records(workbooks, sheet=None, designation=None):
                 skipped.append((item['filename'], sheet_name,
                                 "only the first (day 0) date is present, no data rows yet"))
                 continue
+            try:
+                last_col = find_last_data_col(ws, date_rows[0] - 1)
+            except ValueError as e:      # no Negative header
+                skipped.append((item['filename'], sheet_name, str(e)))
+                continue
             columns = designation_columns(ws, date_rows[0] - 1)
             if not columns:
                 skipped.append((item['filename'], sheet_name,
                                 f"no designation letters found in header row {date_rows[0] - 1}"))
                 continue
             # cross-check on the first data row: triplets = letters + 1 Negative control
-            _, first_vals = scan_row(ws, date_rows[1])
+            first_vals = scan_row(ws, date_rows[1], last_col)
             n_triplets = len(drop_non_numerics(first_vals)) // 3
             if n_triplets != len(columns) + 1:
                 warnings.append((item['filename'], sheet_name,
