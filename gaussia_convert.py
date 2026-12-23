@@ -116,8 +116,19 @@ Checks:
   No Negative header is an ERROR, and the sheet is skipped by ingestion.
 - Value count from column C through the Negative triplicate is a clean
   multiple of 3 (triplets). Nothing to the right of Negative is read.
+- Designation letters in the header row run A, B, C... in order, with none
+  skipped or repeated. Anything else is an ERROR, and the sheet is skipped
+  by ingestion.
 - Dates in column B start with the earliest and get later going down.
   Out-of-order or repeated dates are a WARNING; the rows are still ingested.
+- No date in column B is in the future or before the Date of Surgery (ERROR).
+  Ingestion leaves those rows out, or skips the whole sheet if it's day 0.
+- Gaps of more than MAX_GAP_DAYS between dates (WARNING).
+- Measurements (WARNINGs only): triplets with a CV above MAX_CV, the same
+  triplet on two different dates, and zero or negative readings.
+- Across all sheets and files: the same model/passage/attempt in more than
+  one sheet is an ERROR, and ingestion skips every copy. A passage whose
+  day 0 comes before the previous passage's last reading is a WARNING.
  
 Assumes the same helper functions used in the ingestion script
 (get_model_number, get_passage_number, load_workbooks) are importable
@@ -127,6 +138,7 @@ from your existing utils module — swap the import below to match.
 from datetime import datetime
 import logging
 from pathlib import Path
+import statistics
  
 # from your_utils_module import load_workbooks, get_model_number, get_passage_number
  
@@ -141,6 +153,8 @@ SUCCESS = 26
 logging.addLevelName(SUCCESS, 'SUCCESS')
 LEVELS = {'ERROR': logging.ERROR, 'WARNING': logging.WARNING, 'SUCCESS': SUCCESS}
 DATA_START_COL = 3  # column C — first real-data column, matches ingestion script
+MAX_GAP_DAYS = 30   # warn when two measurement dates are further apart than this
+MAX_CV = 0.25       # warn when a triplet's coefficient of variation is above this (25%)
  
  
 def find_date_rows(ws):
@@ -261,14 +275,167 @@ def check_triplets(ws, date_rows, last_col):
     return issues
  
  
-def qc_check_workbook(item):
+def find_labeled_date(ws, label, stop_row):
+    """Date next to a label above the data, e.g. 'Date of Surgery' in C2 with
+    the date in F2. Searches rows above stop_row for a cell starting with the
+    label, then takes the first real date to its right. None if not found."""
+    for row in ws.iter_rows(min_row=1, max_row=stop_row - 1):
+        for cell in row:
+            if isinstance(cell.value, str) and cell.value.strip().lower().startswith(label.lower()):
+                for c in range(cell.column + 1, ws.max_column + 1):
+                    v = ws.cell(row=cell.row, column=c).value
+                    if isinstance(v, datetime):
+                        return v.date()
+    return None
+
+
+def bad_date_rows(ws, date_rows):
+    """{row: reason} for date rows whose date is in the future or before the
+    Date of Surgery. Used by QC (ERROR) and build_records (row left out)."""
+    today = datetime.now().date()
+    surgery = find_labeled_date(ws, 'date of surgery', date_rows[0]) if date_rows else None
+    bad = {}
+    for row in date_rows:
+        d = ws.cell(row=row, column=2).value.date()
+        if d > today:
+            bad[row] = f"date {d} is in the future"
+        elif surgery and d < surgery:
+            bad[row] = f"date {d} is before the Date of Surgery ({surgery})"
+    return bad
+
+
+def check_date_gaps(ws, date_rows):
+    """Consecutive dates more than MAX_GAP_DAYS apart, which often means a
+    missing row or a wrong month. Backwards dates are left to check_date_order."""
+    issues = []
+    dates = [(row, ws.cell(row=row, column=2).value.date()) for row in date_rows]
+    for (prev_row, prev_date), (row, date) in zip(dates, dates[1:]):
+        gap = (date - prev_date).days
+        if gap > MAX_GAP_DAYS:
+            issues.append(f"Row {row}: {gap} days since the date above it "
+                          f"({prev_date}, row {prev_row}); more than {MAX_GAP_DAYS}")
+    return issues
+
+
+def triplet_columns(ws, header_row, last_col):
+    """[(label, start_col), ...] for every letter plus the Negative control."""
+    return designation_columns(ws, header_row) + [('Negative', last_col - 2)]
+
+
+def check_measurements(ws, date_rows, last_col):
+    """Warnings about the readings themselves, for every letter and the
+    Negative control on every date after day 0:
+      - triplets whose coefficient of variation is above MAX_CV
+      - the same triplet on two different dates (often a copied row)
+      - zero or negative readings"""
+    issues = []
+    seen = defaultdict(list)                  # (label, values) -> [(row, date)]
+    for row in date_rows[1:]:
+        date = ws.cell(row=row, column=2).value.date()
+        for label, start_col in triplet_columns(ws, date_rows[0] - 1, last_col):
+            values, status = read_triplet(ws, row, start_col)
+            if status != 'ok':
+                continue
+            seen[(label, values)].append((row, date))
+            mean = statistics.mean(values)
+            if mean > 0:
+                cv = statistics.stdev(values) / mean
+                if cv > MAX_CV:
+                    issues.append(f"Row {row} {label}: replicates {values} have a CV of "
+                                  f"{cv:.0%}, above {MAX_CV:.0%}")
+        for col in range(DATA_START_COL, min(last_col, ws.max_column) + 1):
+            cell = ws.cell(row=row, column=col)
+            nums = drop_non_numerics([cell.value])
+            if nums and nums[0] <= 0:
+                issues.append(f"{cell.coordinate}: reading is {nums[0]} (zero or negative)")
+
+    for (label, values), hits in seen.items():
+        if len({date for _, date in hits}) > 1:
+            where = ', '.join(f"row {r} ({d})" for r, d in hits)
+            issues.append(f"{label}: identical triplet {values} on different dates: {where}")
+    return issues
+
+
+def sheet_key(ws):
+    """(model, passage, attempt) from the sheet title, or None if it doesn't parse."""
+    try:
+        return tuple(TEST_MODEL_FILE.parse_sheet_title(ws.title))
+    except ValueError:
+        return None
+
+
+def find_duplicate_sheets(workbooks):
+    """{(model, passage, attempt): [(filename, sheet), ...]} for every key that
+    appears in more than one sheet, in the same file or across files.
+    GBX720P1 and GBX720P1_1 count as the same sheet (attempt 1)."""
+    found = defaultdict(list)
+    for item in workbooks:
+        for ws in item['workbook'].worksheets:
+            key = sheet_key(ws)
+            if key:
+                found[key].append((item['filename'], ws.title))
+    return {k: v for k, v in found.items() if len(v) > 1}
+
+
+def last_reading_date(ws, date_rows, last_col):
+    """Latest date row (after day 0) that has any numeric reading, or None."""
+    dates = [ws.cell(row=r, column=2).value.date() for r in date_rows[1:]
+             if drop_non_numerics(scan_row(ws, r, last_col))]
+    return max(dates) if dates else None
+
+
+def check_across_sheets(workbooks):
+    """Checks that need more than one sheet. Returns
+    {(filename, sheet): [(level, message), ...]}.
+      - ERROR: the same model/passage/attempt in more than one sheet
+      - WARNING: a passage's day 0 comes before the last reading of every
+        sheet of the previous passage of the same model"""
+    issues = defaultdict(list)
+    for key, copies in find_duplicate_sheets(workbooks).items():
+        for fname, sname in copies:
+            others = '; '.join(f"{f} | {s}" for f, s in copies if (f, s) != (fname, sname))
+            issues[(fname, sname)].append(
+                ('ERROR', f"GBX{key[0]}P{key[1]} attempt {key[2]} is also in: {others}"))
+
+    passages = defaultdict(lambda: defaultdict(list))   # model -> passage -> [sheet info]
+    for item in workbooks:
+        for ws in item['workbook'].worksheets:
+            key = sheet_key(ws)
+            date_rows = find_date_rows(ws)
+            if not key or not date_rows:
+                continue
+            try:
+                last_col = find_last_data_col(ws, date_rows[0] - 1)
+            except ValueError:
+                continue
+            day0 = ws.cell(row=date_rows[0], column=2).value.date()
+            passages[key[0]][int(key[1])].append(
+                (item['filename'], ws.title, day0, last_reading_date(ws, date_rows, last_col)))
+
+    for model, by_passage in passages.items():
+        order = sorted(by_passage)
+        for prev_p, next_p in zip(order, order[1:]):
+            prev_lasts = [last for *_, last in by_passage[prev_p] if last]
+            if not prev_lasts:
+                continue
+            earliest_last = min(prev_lasts)
+            for fname, sname, day0, _ in by_passage[next_p]:
+                if day0 < earliest_last:
+                    issues[(fname, sname)].append(
+                        ('WARNING', f"day 0 ({day0}) is before the last reading of passage "
+                                    f"P{prev_p} ({earliest_last}); passages look out of time order"))
+    return issues
+
+
+def qc_check_workbook(item, cross_sheet_issues=None):
     filename = item['filename']
     wb = item['workbook']
+    cross_sheet_issues = cross_sheet_issues or {}
     result = {'filename': filename, 'clean_sheets': [], 'flagged_sheets': []}
  
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
-        issues = []
+        issues = list(cross_sheet_issues.get((filename, sheet_name), []))
 
         model_id, passage, title_err = check_title_parses(ws.title)
         if title_err:  # We don't need to read the file if the name is not in the correct format. It's redundant in many cases.
@@ -282,7 +449,13 @@ def qc_check_workbook(item):
                 first_date_issue = check_first_date(ws)
                 if first_date_issue:
                     issues.append(('ERROR', first_date_issue))
+                letter_issue = check_letter_sequence(ws, date_rows[0] - 1)
+                if letter_issue:
+                    issues.append(('ERROR', letter_issue))
                 issues.extend(('WARNING', m) for m in check_date_order(ws, date_rows))
+                for row, reason in bad_date_rows(ws, date_rows).items():
+                    issues.append(('ERROR', f"Row {row}: {reason}"))
+                issues.extend(('WARNING', m) for m in check_date_gaps(ws, date_rows))
                 # Rows that have readings but no datetime in column B
                 letter_cols = designation_columns(ws, date_rows[0] - 1)
                 if letter_cols:
@@ -297,6 +470,7 @@ def qc_check_workbook(item):
                     issues.append(('ERROR', str(e)))
                 else:
                     issues.extend(('WARNING', m) for m in check_triplets(ws, date_rows, last_col))
+                    issues.extend(('WARNING', m) for m in check_measurements(ws, date_rows, last_col))
 
         for level, msg in issues:
             logging.log(LEVELS[level], f"{filename} | {sheet_name} | {msg}")
@@ -318,7 +492,8 @@ def run_qc(workbooks):
     load_workbooks). Returns the per-workbook results; does not load
     anything itself, so QC and ingestion always see the exact same
     in-memory sheets."""
-    all_results = [qc_check_workbook(item) for item in workbooks]
+    cross_sheet_issues = check_across_sheets(workbooks)
+    all_results = [qc_check_workbook(item, cross_sheet_issues) for item in workbooks]
  
     total_flagged = sum(len(r['flagged_sheets']) for r in all_results)
     total_clean = sum(len(r['clean_sheets']) for r in all_results)
@@ -379,6 +554,22 @@ def designation_letters(ws, header_row):
     return [letter for letter, _ in designation_columns(ws, header_row)]
  
  
+def check_letter_sequence(ws, header_row):
+    """The designation letters in the header row (left of Negative) should run
+    A, B, C... in order with none skipped or repeated. Returns an issue string,
+    or None if they're fine or there are no letters (build_records already
+    skips sheets with no letters). Used by both QC and build_records, so a
+    sheet that fails here is flagged as an ERROR and never ingested."""
+    letters = designation_letters(ws, header_row)
+    if not letters:
+        return None
+    expected = [chr(ord('A') + i) for i in range(len(letters))]
+    if letters != expected:
+        return (f"Header row {header_row}: designation letters are "
+                f"{', '.join(letters)}; expected {', '.join(expected)}")
+    return None
+
+
 def read_triplet(ws, row, start_col):
     """The 3 replicate readings for one mouse on one date row, read by column
     position (not by order), so a harvested/blank mouse can't shift the
@@ -401,6 +592,7 @@ def build_records(workbooks, sheet=None, designation=None):
     measurements: it is recorded as first_date but never read for data. Real
     data starts on the second date row."""
     records, skipped, warnings = [], [], []
+    duplicates = {copy for copies in find_duplicate_sheets(workbooks).values() for copy in copies}
     for item in workbooks:
         wb = item['workbook']
         for sheet_name in wb.sheetnames:
@@ -411,6 +603,10 @@ def build_records(workbooks, sheet=None, designation=None):
                 TEST_MODEL_FILE.parse_sheet_title(ws.title)
             except ValueError as e:      # bad sheet title
                 skipped.append((item['filename'], sheet_name, str(e)))
+                continue
+            if (item['filename'], sheet_name) in duplicates:   # same sheet in 2+ places
+                skipped.append((item['filename'], sheet_name,
+                                "same model/passage/attempt is in another sheet; no copy is ingested"))
                 continue
             date_rows = find_date_rows(ws)
             if not date_rows:
@@ -430,6 +626,18 @@ def build_records(workbooks, sheet=None, designation=None):
                 skipped.append((item['filename'], sheet_name,
                                 f"no designation letters found in header row {date_rows[0] - 1}"))
                 continue
+            letter_issue = check_letter_sequence(ws, date_rows[0] - 1)
+            if letter_issue:             # letters out of order: don't write bad data
+                skipped.append((item['filename'], sheet_name, letter_issue))
+                continue
+            bad_dates = bad_date_rows(ws, date_rows)
+            if date_rows[0] in bad_dates:    # day 0 is wrong, so first_date would be too
+                skipped.append((item['filename'], sheet_name,
+                                f"day-0 row {date_rows[0]}: {bad_dates[date_rows[0]]}"))
+                continue
+            if bad_dates:
+                warnings.append((item['filename'], sheet_name, "rows left out because of date errors: " +
+                                 ', '.join(f"row {r} ({why})" for r, why in bad_dates.items())))
             # cross-check on the first data row: triplets = letters + 1 Negative control
             first_vals = scan_row(ws, date_rows[1], last_col)
             n_triplets = len(drop_non_numerics(first_vals)) // 3
@@ -439,6 +647,8 @@ def build_records(workbooks, sheet=None, designation=None):
                                  f"on row {date_rows[1]} (expected letters + 1 Negative)"))
             partial = []
             for row_num in date_rows[1:]:           # skip row 0: day 0, no data
+                if row_num in bad_dates:
+                    continue                        # future / before surgery date
                 row_date = ws.cell(row=row_num, column=2).value
                 for letter, start_col in columns:
                     if designation and letter != designation.upper():
